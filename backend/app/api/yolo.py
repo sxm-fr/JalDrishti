@@ -4,12 +4,17 @@ API routes for JalDrishti YOLOv11 Computer Vision Inspection, Inference & Resour
 
 from __future__ import annotations
 
+import asyncio
+import os
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, HTTPException, Query, Request
+import anyio
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from ..core.supabase import verify_bearer_token
 from ..services.yolo_service import (
+    MAX_IMAGE_BYTES,
     YOLOConfigurationError,
     YOLOInferenceError,
     YOLOWeightsNotFoundError,
@@ -18,6 +23,33 @@ from ..services.yolo_service import (
 from ..services.satellite_providers import SatelliteProviderError
 
 router = APIRouter(prefix="/api/yolo", tags=["YOLOv11 Computer Vision"])
+
+_MAX_CONCURRENT_INFERENCE = max(1, int(os.getenv("MAX_CONCURRENT_INFERENCE", "2")))
+_inference_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def _get_inference_semaphore() -> asyncio.Semaphore:
+    global _inference_semaphore
+    if _inference_semaphore is None:
+        _inference_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_INFERENCE)
+    return _inference_semaphore
+
+
+def _require_optional_auth(authorization: Optional[str]) -> None:
+    require_auth = os.getenv("SUPABASE_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes")
+    if authorization:
+        info = verify_bearer_token(authorization)
+        if not info["authenticated"]:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Unauthorized: {info.get('reason') or 'Invalid Bearer token.'}",
+            )
+        return
+    if require_auth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required: supply Authorization: Bearer <supabase_jwt>.",
+        )
 
 
 class YoloDetectRequest(BaseModel):
@@ -70,21 +102,24 @@ def get_yolo_status() -> Dict[str, Any]:
     "/detect",
     summary="Run YOLOv11 detection on an uploaded base64 image or satellite tile",
 )
-def detect_with_yolo(req: YoloDetectRequest):
-    """Run YOLOv11 inference with georeferencing and confidence filtering."""
+async def detect_with_yolo(req: YoloDetectRequest):
+    """Run YOLOv11 inference with georeferencing, bounded concurrency, and confidence filtering."""
     try:
-        return yolo_manager.run_detection(
-            image_base64=req.imageBase64,
-            satellite_provider=req.satelliteProvider,
-            lat=req.lat,
-            lng=req.lng,
-            bbox=req.bbox,
-            date=req.date,
-            gps=req.gps,
-            conf_threshold=req.confThreshold,
-            iou_threshold=req.iouThreshold,
-            requested_classes=req.requestedClasses,
-        )
+        async with _get_inference_semaphore():
+            return await anyio.to_thread.run_sync(
+                lambda: yolo_manager.run_detection(
+                    image_base64=req.imageBase64,
+                    satellite_provider=req.satelliteProvider,
+                    lat=req.lat,
+                    lng=req.lng,
+                    bbox=req.bbox,
+                    date=req.date,
+                    gps=req.gps,
+                    conf_threshold=req.confThreshold,
+                    iou_threshold=req.iouThreshold,
+                    requested_classes=req.requestedClasses,
+                )
+            )
     except Exception as exc:
         return _handle_yolo_error(exc)
 
@@ -104,17 +139,31 @@ async def detect_raw_file_with_yolo(
 ):
     """Accept raw JPEG/PNG/GeoTIFF binary payload and run YOLOv11 detection."""
     try:
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_IMAGE_BYTES:
+                    raise HTTPException(status_code=413, detail="Uploaded image exceeds 20 MB limit.")
+            except ValueError:
+                pass
         raw_bytes = await request.body()
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded image exceeds 20 MB limit.")
         parsed_bbox = [float(v.strip()) for v in bbox.split(",") if v.strip()] if bbox else None
-        return yolo_manager.run_detection(
-            image_bytes=raw_bytes,
-            lat=lat,
-            lng=lng,
-            bbox=parsed_bbox,
-            gps=gps,
-            conf_threshold=conf_threshold,
-            iou_threshold=iou_threshold,
-        )
+        async with _get_inference_semaphore():
+            return await anyio.to_thread.run_sync(
+                lambda: yolo_manager.run_detection(
+                    image_bytes=raw_bytes,
+                    lat=lat,
+                    lng=lng,
+                    bbox=parsed_bbox,
+                    gps=gps,
+                    conf_threshold=conf_threshold,
+                    iou_threshold=iou_threshold,
+                )
+            )
+    except HTTPException:
+        raise
     except Exception as exc:
         return _handle_yolo_error(exc)
 
@@ -134,7 +183,8 @@ def get_yolo_detections(
     "/detections",
     summary="Clear recorded YOLOv11 detection session history",
 )
-def clear_yolo_detections() -> Dict[str, Any]:
+def clear_yolo_detections(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    _require_optional_auth(authorization)
     return yolo_manager.clear_detections()
 
 
@@ -142,5 +192,6 @@ def clear_yolo_detections() -> Dict[str, Any]:
     "/release",
     summary="Release loaded YOLOv11 model weights and accelerator memory",
 )
-def release_yolo_resources() -> Dict[str, Any]:
+def release_yolo_resources(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    _require_optional_auth(authorization)
     return yolo_manager.release()

@@ -63,10 +63,28 @@ WAYBACK_CONFIG_URL = "https://s3-us-west-2.amazonaws.com/config.maptiles.arcgis.
 
 WAYBACK_CACHE_TTL_S = 3600
 IMAGE_CACHE_TTL_S = 1800
+MAX_CACHE_ENTRIES = max(16, int(os.getenv("SATELLITE_CACHE_MAX_ENTRIES", "64")))
 
+_cache_lock = threading.Lock()
 _wayback_cache: Dict[str, Any] = {"timestamp": 0.0, "releases": []}
 _response_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _spectral_grid_cache: Dict[str, Tuple[float, Dict[str, np.ndarray]]] = {}
+
+
+def _bounded_cache_set(cache: Dict[str, Any], key: str, value: Any, max_entries: int = MAX_CACHE_ENTRIES) -> None:
+    with _cache_lock:
+        if key in cache:
+            del cache[key]
+        while len(cache) >= max_entries:
+            oldest_key = next(iter(cache))
+            del cache[oldest_key]
+        cache[key] = value
+
+
+def clear_provider_caches() -> None:
+    with _cache_lock:
+        _response_cache.clear()
+        _spectral_grid_cache.clear()
 
 
 def _get_timeout_s() -> float:
@@ -575,9 +593,10 @@ def _build_spectral_outputs(
     ndvi_256 = cv2.resize(np.where(valid_ndvi, ndvi, 0.0).astype(np.float32), (256, 256), interpolation=cv2.INTER_NEAREST)
     ndwi_256 = cv2.resize(np.where(valid_ndwi, ndwi, 0.0).astype(np.float32), (256, 256), interpolation=cv2.INTER_NEAREST)
     valid_256 = cv2.resize(valid_both.astype(np.uint8), (256, 256), interpolation=cv2.INTER_NEAREST) > 0
-    _spectral_grid_cache[grid_cache_key] = (
-        time.time(),
-        {"ndvi": ndvi_256, "ndwi": ndwi_256, "valid": valid_256},
+    _bounded_cache_set(
+        _spectral_grid_cache,
+        grid_cache_key,
+        (time.time(), {"ndvi": ndvi_256, "ndwi": ndwi_256, "valid": valid_256}),
     )
 
     ndvi_up = cv2.resize(np.where(valid_ndvi, ndvi, 0.0).astype(np.float32), (512, 512), interpolation=cv2.INTER_NEAREST)
@@ -1045,7 +1064,7 @@ class CopernicusCDSEProvider(SatelliteImageryProvider):
         else:
             result = self._fetch_via_stac_quicklook(query, features[0])
 
-        _response_cache[cache_key] = (time.time(), result)
+        _bounded_cache_set(_response_cache, cache_key, (time.time(), result))
         return result
 
 
@@ -1270,7 +1289,7 @@ class EarthSearchSentinel2Provider(SatelliteImageryProvider):
                 "missingBands": missing_bands,
             },
         )
-        _response_cache[cache_key] = (time.time(), result)
+        _bounded_cache_set(_response_cache, cache_key, (time.time(), result))
         return result
 
 
@@ -1278,13 +1297,23 @@ class EarthSearchSentinel2Provider(SatelliteImageryProvider):
 # Provider 3: Esri World Imagery Wayback (Historical High-Res Optical)
 # ---------------------------------------------------------------------------
 
-def get_wayback_releases() -> List[Dict[str, str]]:
+def get_wayback_releases(
+    *,
+    timeout: Optional[float] = None,
+    max_retries: Optional[int] = None,
+) -> List[Dict[str, str]]:
     """Fetch and cache the chronological catalog of Esri World Imagery Wayback releases."""
     now = time.time()
     if _wayback_cache["releases"] and (now - _wayback_cache["timestamp"]) < WAYBACK_CACHE_TTL_S:
         return _wayback_cache["releases"]
 
-    resp = request_with_retry("GET", WAYBACK_CONFIG_URL, provider="esri_wayback")
+    resp = request_with_retry(
+        "GET",
+        WAYBACK_CONFIG_URL,
+        provider="esri_wayback",
+        timeout=timeout,
+        max_retries=max_retries,
+    )
     raw_cfg = resp.json()
 
     releases: List[Dict[str, str]] = []
@@ -1363,7 +1392,7 @@ class EsriWaybackProvider(SatelliteImageryProvider):
     def describe(self) -> Dict[str, Any]:
         earliest, latest, count = "2014-02-20", "present", 0
         try:
-            releases = get_wayback_releases()
+            releases = get_wayback_releases(timeout=2.5, max_retries=0)
             if releases:
                 earliest = releases[0]["date"]
                 latest = releases[-1]["date"]
@@ -1505,7 +1534,7 @@ class EsriWaybackProvider(SatelliteImageryProvider):
                 "note": "Cloud cover filter does not apply to cloud-free Esri Wayback mosaics.",
             },
         )
-        _response_cache[cache_key] = (time.time(), result)
+        _bounded_cache_set(_response_cache, cache_key, (time.time(), result))
         return result
 
 

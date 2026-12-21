@@ -2,9 +2,12 @@
 FastAPI routes for GIS layers, GeoJSON exports, and PostGIS spatial queries.
 """
 
+import os
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
+
+from ..core.supabase import verify_bearer_token
 
 from ..services.db_migrations import get_migration_status
 from ..services.gis_postgis import (
@@ -55,8 +58,24 @@ def list_watersheds_geojson():
 
 
 @router.post("/watersheds", status_code=201)
-def create_or_update_watershed(req: WatershedCreateRequest):
+def create_or_update_watershed(
+    req: WatershedCreateRequest,
+    authorization: Optional[str] = Header(None),
+):
     """Store a validated EPSG:4326 watershed polygon boundary with metric UTM area calculation."""
+    require_auth = os.getenv("SUPABASE_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes")
+    if authorization:
+        info = verify_bearer_token(authorization)
+        if not info["authenticated"]:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Unauthorized: {info.get('reason') or 'Invalid Bearer token.'}",
+            )
+    elif require_auth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required: supply Authorization: Bearer <supabase_jwt>.",
+        )
     try:
         return register_watershed_boundary(
             code=req.code,
