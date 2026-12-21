@@ -54,6 +54,7 @@ class FakePsycopg3Cursor:
                 "001_initial_postgis",
                 "002_ai_detections_and_spatial_queries",
                 "003_supabase_storage_and_analytics",
+                "004_service_role_grants_and_core_rpcs",
             ):
                 if f"'{ver}'" in sql and "INSERT INTO public.schema_migrations" in sql:
                     self.conn.staged_versions.add(ver)
@@ -144,6 +145,7 @@ def test_apply_pending_migrations_keeps_psycopg3_connection_open_across_all_migr
         "001_initial_postgis",
         "002_ai_detections_and_spatial_queries",
         "003_supabase_storage_and_analytics",
+        "004_service_role_grants_and_core_rpcs",
     ]
     assert result["skipped"] == []
     assert fake_conn.closed is True
@@ -200,6 +202,7 @@ def test_get_migration_status_falls_back_to_direct_postgres_when_postgrest_fails
             "001_initial_postgis",
             "002_ai_detections_and_spatial_queries",
             "003_supabase_storage_and_analytics",
+            "004_service_role_grants_and_core_rpcs",
         ]
     )
     monkeypatch.setattr(db_migrations, "supabase", FailingPostgrest())
@@ -208,7 +211,65 @@ def test_get_migration_status_falls_back_to_direct_postgres_when_postgrest_fails
     status = db_migrations.get_migration_status()
 
     assert status["dbConnected"] is True
-    assert status["appliedCount"] == 3
-    assert len(status["appliedVersions"]) == 3
+    assert status["appliedCount"] == 4
+    assert len(status["appliedVersions"]) == 4
     assert all(m["applied"] for m in status["migrations"])
     assert fake_conn.closed is True
+
+
+def test_migration_004_grants_least_privilege_only_to_service_role():
+    up_sql = db_migrations.load_migration_sql("004_service_role_grants_and_core_rpcs", "up")
+    assert "GRANT USAGE ON SCHEMA public TO service_role" in up_sql
+    for tbl in (
+        "public.schema_migrations",
+        "public.watersheds",
+        "public.evidence_points",
+        "public.ai_detections",
+        "public.storage_objects",
+        "public.satellite_scenes",
+        "public.spectral_index_results",
+        "public.change_detection_results",
+    ):
+        assert tbl in up_sql
+    for fn in (
+        "public.jaldrishti_find_nearby_assets",
+        "public.jaldrishti_locate_watershed",
+        "public.jaldrishti_watersheds_geojson",
+        "public.jaldrishti_evidence_geojson",
+        "public.jaldrishti_bbox_query",
+        "public.jaldrishti_intersect_polygon",
+        "public.jaldrishti_ai_detections_geojson",
+    ):
+        assert fn in up_sql
+    assert "TO anon" not in up_sql
+    assert "TO authenticated" not in up_sql
+
+
+def test_postgis_live_status_reflects_rpc_permission_and_success(monkeypatch):
+    from app.services import gis_postgis
+
+    class PermissionDeniedRpc:
+        def rpc(self, _name: str, _params: dict):
+            raise RuntimeError("permission denied for table watersheds (42501)")
+
+    monkeypatch.setattr(gis_postgis, "supabase", PermissionDeniedRpc())
+    denied_status = gis_postgis.get_gis_status()
+    assert denied_status["postgisLive"] is False
+    assert denied_status["engine"] == "spatial_geojson_engine"
+
+    class WorkingRpcResp:
+        data = {"type": "FeatureCollection", "features": []}
+
+    class WorkingRpcExec:
+        def execute(self):
+            return WorkingRpcResp()
+
+    class WorkingRpcClient:
+        def rpc(self, name: str, _params: dict):
+            assert name == "jaldrishti_watersheds_geojson"
+            return WorkingRpcExec()
+
+    monkeypatch.setattr(gis_postgis, "supabase", WorkingRpcClient())
+    live_status = gis_postgis.get_gis_status()
+    assert live_status["postgisLive"] is True
+    assert live_status["engine"] == "postgis_supabase"
