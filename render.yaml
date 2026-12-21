@@ -20,7 +20,7 @@ services:
       - key: MAX_CONCURRENT_INFERENCE
         value: "2"
       - key: ALLOWED_ORIGINS
-        value: "https://jaldrishti.vercel.app"
+        value: "https://jal-drishti-brown.vercel.app,https://www.jaldrishti.space,https://jaldrishti.space"
       - key: DATABASE_URL
         sync: false
       - key: SUPABASE_URL
