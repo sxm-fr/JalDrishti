@@ -1,0 +1,19 @@
+# Root Docker build context exclusions for JalDrishti backend image
+.git
+.github
+node_modules
+dist
+docs
+data
+.venv
+backend/.venv
+backend/tests
+backend/.pytest_cache
+**/__pycache__
+*.pyc
+*.pyo
+*.log
+.env
+.env.*
+!.env.example
+!backend/.env.example

@@ -3,7 +3,7 @@ services:
     name: jaldrishti-backend
     runtime: docker
     dockerfilePath: ./backend/Dockerfile
-    dockerContext: ./backend
+    dockerContext: .
     plan: free
     healthCheckPath: /api/health
     envVars:
@@ -11,6 +11,14 @@ services:
         value: "1"
       - key: PORT
         value: "8000"
+      - key: GDAL_CACHEMAX
+        value: "32"
+      - key: OMP_NUM_THREADS
+        value: "2"
+      - key: OPENBLAS_NUM_THREADS
+        value: "2"
+      - key: MAX_CONCURRENT_INFERENCE
+        value: "2"
       - key: ALLOWED_ORIGINS
         value: "https://jaldrishti.vercel.app"
       - key: SUPABASE_URL
