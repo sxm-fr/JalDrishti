@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from ..core.supabase import verify_bearer_token
 
-from ..services.db_migrations import get_migration_status
+from ..services.db_migrations import apply_pending_migrations, get_migration_status
 from ..services.gis_postgis import (
     get_ai_detections_geojson,
     get_evidence_geojson,
@@ -49,6 +49,28 @@ def gis_engine_status():
 def gis_migration_status():
     """Inspect PostGIS database migration versions and rollback availability."""
     return get_migration_status()
+
+
+@router.post("/migrations/apply")
+def gis_apply_migrations(authorization: Optional[str] = Header(None)):
+    """Safely apply pending idempotent SQL migrations to DATABASE_URL and reload PostgREST schema."""
+    require_auth = os.getenv("SUPABASE_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes")
+    if authorization:
+        info = verify_bearer_token(authorization)
+        if not info["authenticated"]:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Invalid authentication token: {info.get('reason')}",
+            )
+    elif require_auth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authorization: Bearer <token> header is required when SUPABASE_REQUIRE_AUTH=true.",
+        )
+    res = apply_pending_migrations()
+    if not res.get("success"):
+        raise HTTPException(status_code=503, detail=res.get("error") or "Failed to apply migrations.")
+    return res
 
 
 @router.get("/watersheds")

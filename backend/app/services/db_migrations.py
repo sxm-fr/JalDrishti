@@ -52,6 +52,9 @@ def list_migration_pairs(migrations_dir: Optional[Path] = None) -> List[Dict[str
     return pairs
 
 
+_last_migration_result: Optional[Dict[str, Any]] = None
+
+
 def get_migration_status() -> Dict[str, Any]:
     """Inspect available migrations and query applied versions from `schema_migrations` if connected."""
     pairs = list_migration_pairs()
@@ -67,10 +70,33 @@ def get_migration_status() -> Dict[str, Any]:
         except Exception:
             db_connected = False
 
+    if not db_connected:
+        conn = None
+        try:
+            conn = get_postgres_connection()
+            if conn is not None:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT to_regclass('public.schema_migrations') IS NOT NULL;"
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        cur.execute("SELECT version FROM public.schema_migrations ORDER BY applied_at, version;")
+                        applied_versions = [str(r[0]) for r in cur.fetchall()]
+                        db_connected = True
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     for p in pairs:
         p["applied"] = p["version"] in applied_versions
 
-    return {
+    out: Dict[str, Any] = {
         "migrationsDir": str(MIGRATIONS_DIR),
         "dbConnected": db_connected,
         "totalMigrations": len(pairs),
@@ -78,6 +104,9 @@ def get_migration_status() -> Dict[str, Any]:
         "appliedVersions": applied_versions,
         "migrations": pairs,
     }
+    if _last_migration_result is not None:
+        out["lastApplyResult"] = _last_migration_result
+    return out
 
 
 def load_migration_sql(version: str, direction: str = "up") -> str:
@@ -98,17 +127,21 @@ def load_migration_sql(version: str, direction: str = "up") -> str:
 def apply_pending_migrations() -> Dict[str, Any]:
     """
     Execute pending `.up.sql` migrations directly against `DATABASE_URL` PostgreSQL.
-    Each migration runs inside a transaction and is recorded in `public.schema_migrations`.
+    Each migration runs inside a transaction, records itself in `public.schema_migrations`,
+    and notifies PostgREST to reload its schema cache.
     """
+    global _last_migration_result
     pairs = list_migration_pairs()
     conn = get_postgres_connection()
     if conn is None:
-        return {
+        res = {
             "success": False,
             "applied": [],
             "skipped": [p["version"] for p in pairs],
             "error": "DATABASE_URL is not configured or psycopg is unavailable.",
         }
+        _last_migration_result = res
+        return res
 
     applied_now: List[str] = []
     skipped: List[str] = []
@@ -138,9 +171,21 @@ def apply_pending_migrations() -> Dict[str, Any]:
                     cur.execute(sql_text)
             applied_now.append(ver)
 
-        return {"success": True, "applied": applied_now, "skipped": skipped, "error": None}
+        if applied_now:
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute("NOTIFY pgrst, 'reload schema';")
+            except Exception:
+                pass
+
+        res = {"success": True, "applied": applied_now, "skipped": skipped, "error": None}
+        _last_migration_result = res
+        return res
     except Exception as exc:
-        return {"success": False, "applied": applied_now, "skipped": skipped, "error": str(exc)}
+        res = {"success": False, "applied": applied_now, "skipped": skipped, "error": str(exc)}
+        _last_migration_result = res
+        return res
     finally:
         try:
             conn.close()

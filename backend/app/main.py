@@ -43,10 +43,22 @@ def _init_earth_engine_bg() -> None:
         ee_state["message"] = f"Earth Engine idle: {str(ee_err)[:100]}"
 
 
+def _apply_migrations_bg() -> None:
+    try:
+        from .services.db_migrations import apply_pending_migrations
+        res = apply_pending_migrations()
+        if res.get("success"):
+            print(f"DB migrations check complete: applied={res.get('applied')}, skipped={res.get('skipped')}")
+        else:
+            print(f"DB migrations skipped/failed: {res.get('error')}")
+    except Exception as mig_err:
+        print(f"DB migrations startup warning: {mig_err}")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    t = threading.Thread(target=_init_earth_engine_bg, daemon=True)
-    t.start()
+    threading.Thread(target=_init_earth_engine_bg, daemon=True).start()
+    threading.Thread(target=_apply_migrations_bg, daemon=True).start()
     yield
     try:
         from .services.yolo_service import yolo_manager
