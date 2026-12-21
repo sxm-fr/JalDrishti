@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { API_BASE } from '../utils/apiConfig';
 
 export const YOLO_TARGET_CLASSES = [
   { key: 'water_bodies', label: 'Water bodies', shortLabel: 'Water bodies', color: '#0284c7' },
@@ -74,7 +75,7 @@ export function computeDetectionMetrics(runs = []) {
  * Connects to /api/yolo/status, /api/yolo/detect, and /api/yolo/detections.
  */
 export default function YoloDetectionPanel({
-  apiBase = '',
+  apiBase = API_BASE,
   gps = '18.9186, 74.4172',
   externalRuns = null,
   externalCategoryFilter = null,

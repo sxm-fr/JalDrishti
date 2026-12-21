@@ -698,6 +698,7 @@ class YoloDetectionManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._inference_semaphore = threading.BoundedSemaphore(2)
         self._backend: Optional[YOLODetectorBackend] = None
         self._loaded_weights_path: Optional[str] = None
         self._detection_history: List[Dict[str, Any]] = []
@@ -889,11 +890,12 @@ class YoloDetectionManager:
         coverage = evaluate_class_coverage(trained_names)
         target_by_cid = {item["classId"]: item for item in coverage["supportedTargetClasses"]}
 
-        raw_detections = backend.predict(
-            bgr_img,
-            conf_threshold=conf,
-            iou_threshold=float(iou_threshold),
-        )
+        with self._inference_semaphore:
+            raw_detections = backend.predict(
+                bgr_img,
+                conf_threshold=conf,
+                iou_threshold=float(iou_threshold),
+            )
 
         # Optional filtering to requested target class keys
         req_set = {_normalize_label(c) for c in requested_classes} if requested_classes else None

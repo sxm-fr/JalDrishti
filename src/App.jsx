@@ -7,24 +7,7 @@ import YoloDetectionPanel, {
   YOLO_TARGET_CLASSES,
   computeDetectionMetrics,
 } from './components/YoloDetectionPanel';
-
-// In development: API_BASE is '' so requests use Vite dev server proxy (:5501 -> :8001)
-// In production (Vercel): API_BASE uses VITE_API_BASE_URL pointing to the deployed FastAPI backend
-const API_BASE = import.meta.env.VITE_API_BASE_URL
-  ? import.meta.env.VITE_API_BASE_URL.replace(/\/+$/, '')
-  : '';
-
-function getOptionalAuthHeaders() {
-  try {
-    const token =
-      window.sessionStorage?.getItem('jaldrishti_auth_token') ||
-      window.localStorage?.getItem('jaldrishti_auth_token');
-    if (token) return { Authorization: `Bearer ${token}` };
-  } catch {
-    // Ignore storage unavailability
-  }
-  return {};
-}
+import { API_BASE, getOptionalAuthHeaders } from './utils/apiConfig';
 
 function parseGpsCoordinates(gpsStr) {
   if (!gpsStr) return [24.5748, 80.8321];

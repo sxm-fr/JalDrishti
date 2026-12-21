@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { API_BASE } from '../utils/apiConfig';
 import {
   fetchLocationSatelliteImage,
   parseCoordinates,
@@ -586,7 +587,7 @@ function ProviderComparisonCard({ data, apiBase = '' }) {
  * Location-based Satellite Image Fetcher & Dual-API Before/After Comparator.
  */
 export default function SatelliteComparePanel({
-  apiBase = '',
+  apiBase = API_BASE,
   gps,
   onLocationChange,
   onSentinelTelemetry,
