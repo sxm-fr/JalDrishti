@@ -9,7 +9,7 @@ BEGIN
             public.jaldrishti_watersheds_geojson(),
             public.jaldrishti_evidence_geojson(),
             public.jaldrishti_bbox_query(DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION),
-            public.jaldrishti_intersect_polygon(TEXT),
+            public.jaldrishti_intersect_polygon(JSONB),
             public.jaldrishti_ai_detections_geojson()
         FROM service_role;
 

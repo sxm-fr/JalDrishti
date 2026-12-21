@@ -173,10 +173,37 @@ BEGIN
             public.jaldrishti_watersheds_geojson(),
             public.jaldrishti_evidence_geojson(),
             public.jaldrishti_bbox_query(DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION),
-            public.jaldrishti_intersect_polygon(TEXT),
+            public.jaldrishti_intersect_polygon(JSONB),
             public.jaldrishti_ai_detections_geojson()
         TO service_role;
     END IF;
+END $$;
+
+-- 3. Verify via pg_proc/pg_namespace that all 7 required GIS RPCs exist with expected identity arguments
+DO $$
+DECLARE
+    expected_sigs TEXT[] := ARRAY[
+        'jaldrishti_find_nearby_assets(double precision, double precision, double precision, integer)',
+        'jaldrishti_locate_watershed(double precision, double precision)',
+        'jaldrishti_watersheds_geojson()',
+        'jaldrishti_evidence_geojson()',
+        'jaldrishti_bbox_query(double precision, double precision, double precision, double precision)',
+        'jaldrishti_intersect_polygon(jsonb)',
+        'jaldrishti_ai_detections_geojson()'
+    ];
+    sig TEXT;
+BEGIN
+    FOREACH sig IN ARRAY expected_sigs LOOP
+        IF NOT EXISTS (
+            SELECT 1
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND (p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')') = sig
+        ) THEN
+            RAISE EXCEPTION 'Required GIS RPC function missing: public.%', sig;
+        END IF;
+    END LOOP;
 END $$;
 
 INSERT INTO public.schema_migrations (version, description)

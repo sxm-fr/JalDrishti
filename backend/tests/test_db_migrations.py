@@ -232,17 +232,38 @@ def test_migration_004_grants_least_privilege_only_to_service_role():
     ):
         assert tbl in up_sql
     for fn in (
-        "public.jaldrishti_find_nearby_assets",
-        "public.jaldrishti_locate_watershed",
-        "public.jaldrishti_watersheds_geojson",
-        "public.jaldrishti_evidence_geojson",
-        "public.jaldrishti_bbox_query",
-        "public.jaldrishti_intersect_polygon",
-        "public.jaldrishti_ai_detections_geojson",
+        "public.jaldrishti_find_nearby_assets(DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, INTEGER)",
+        "public.jaldrishti_locate_watershed(DOUBLE PRECISION, DOUBLE PRECISION)",
+        "public.jaldrishti_watersheds_geojson()",
+        "public.jaldrishti_evidence_geojson()",
+        "public.jaldrishti_bbox_query(DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION)",
+        "public.jaldrishti_intersect_polygon(JSONB)",
+        "public.jaldrishti_ai_detections_geojson()",
     ):
         assert fn in up_sql
+    assert "jaldrishti_intersect_polygon(TEXT)" not in up_sql
+    assert "pg_get_function_identity_arguments" in up_sql
     assert "TO anon" not in up_sql
     assert "TO authenticated" not in up_sql
+
+
+def test_migration_004_fails_loudly_when_required_rpc_missing(monkeypatch):
+    fake_conn = FakePsycopg3Connection(
+        initially_applied=[
+            "001_initial_postgis",
+            "002_ai_detections_and_spatial_queries",
+            "003_supabase_storage_and_analytics",
+        ],
+        fail_on_sql_substring="jaldrishti_intersect_polygon(JSONB)",
+    )
+    monkeypatch.setattr(db_migrations, "get_postgres_connection", lambda: fake_conn)
+    monkeypatch.setattr(db_migrations, "_last_migration_result", None)
+
+    result = db_migrations.apply_pending_migrations()
+    assert result["success"] is False
+    assert "004_service_role_grants_and_core_rpcs" not in fake_conn.applied_versions
+    assert fake_conn.rollback_count == 1
+    assert fake_conn.closed is True
 
 
 def test_postgis_live_status_reflects_rpc_permission_and_success(monkeypatch):
