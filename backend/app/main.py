@@ -5,9 +5,11 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(_BACKEND_ROOT) not in sys.path:
@@ -51,6 +53,38 @@ async def lifespan(_app: FastAPI):
         yolo_manager.release()
     except Exception:
         pass
+    try:
+        from .services.satellite_providers import clear_provider_caches
+        clear_provider_caches()
+    except Exception:
+        pass
+
+
+MAX_DEFAULT_BODY_BYTES = 25 * 1024 * 1024
+MAX_RAW_UPLOAD_BODY_BYTES = 50 * 1024 * 1024
+
+
+class SecurityAndBodyLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        max_bytes = (
+            MAX_RAW_UPLOAD_BODY_BYTES
+            if request.url.path.startswith("/api/storage/upload-raw")
+            else MAX_DEFAULT_BODY_BYTES
+        )
+        cl = request.headers.get("content-length")
+        if cl:
+            try:
+                if int(cl) > max_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": f"Request payload exceeds {max_bytes // (1024 * 1024)} MB limit."},
+                    )
+            except ValueError:
+                pass
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
 
 
 app = FastAPI(
@@ -59,6 +93,7 @@ app = FastAPI(
     version="1.1.0",
     lifespan=lifespan,
 )
+app.add_middleware(SecurityAndBodyLimitMiddleware)
 
 # ---------------------------------------------------------------------------
 # CORS Configuration
@@ -105,9 +140,9 @@ import cv2
 # Models
 # ---------------------------------------------------------------------------
 class EvidenceSubmission(BaseModel):
-    village: str = Field(..., example="Rampur")
-    assetType: str = Field(..., example="Check Dam")
-    assetId: str = Field(..., example="North Nala Check Dam 4")
+    village: str = Field(..., json_schema_extra={"example": "Rampur"})
+    assetType: str = Field(..., json_schema_extra={"example": "Check Dam"})
+    assetId: str = Field(..., json_schema_extra={"example": "North Nala Check Dam 4"})
     observation: Optional[str] = ""
     photoName: Optional[str] = ""
     photoBase64: Optional[str] = None
@@ -407,6 +442,20 @@ def submit_evidence(submission: EvidenceSubmission, authorization: Optional[str]
     Accept new field evidence, run automated CV checks (simulated blur/light scoring
     and asset classifier), assign risk rating, and register the evidence.
     """
+    require_auth = os.getenv("SUPABASE_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes")
+    if authorization:
+        info = verify_bearer_token(authorization)
+        if not info["authenticated"]:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Unauthorized: {info.get('reason') or 'Invalid Bearer token.'}",
+            )
+    elif require_auth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required: supply Authorization: Bearer <supabase_jwt>.",
+        )
+
     if not submission.village or not submission.assetType:
         raise HTTPException(status_code=400, detail="Village and Asset Type are required.")
 
@@ -625,7 +674,7 @@ def get_analysis_data():
 DEFAULT_EE_PROJECT = "logical-line-477605-m8"
 
 class EEConfigRequest(BaseModel):
-    project: str = Field(..., example="logical-line-477605-m8")
+    project: str = Field(..., json_schema_extra={"example": "logical-line-477605-m8"})
 
 
 ee_state = {
@@ -658,8 +707,21 @@ def get_earth_engine_status():
 
 
 @app.post("/api/earthengine/config")
-def set_earth_engine_project(req: EEConfigRequest):
+def set_earth_engine_project(req: EEConfigRequest, authorization: Optional[str] = Header(None)):
     """Authenticate and initialize Google Earth Engine with a GCP Project ID."""
+    require_auth = os.getenv("SUPABASE_REQUIRE_AUTH", "false").lower() in ("1", "true", "yes")
+    if authorization:
+        info = verify_bearer_token(authorization)
+        if not info["authenticated"]:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Unauthorized: {info.get('reason') or 'Invalid Bearer token.'}",
+            )
+    elif require_auth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required: supply Authorization: Bearer <supabase_jwt>.",
+        )
     try:
         import ee
         ee.Initialize(project=req.project)
