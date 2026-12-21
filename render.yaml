@@ -21,6 +21,8 @@ services:
         value: "2"
       - key: ALLOWED_ORIGINS
         value: "https://jaldrishti.vercel.app"
+      - key: DATABASE_URL
+        sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY

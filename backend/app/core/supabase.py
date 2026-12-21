@@ -36,6 +36,7 @@ SUPABASE_SERVICE_ROLE_KEY: Optional[str] = (
 )
 SUPABASE_KEY: Optional[str] = SUPABASE_SERVICE_ROLE_KEY
 SUPABASE_ANON_KEY: Optional[str] = os.getenv("SUPABASE_ANON_KEY") or None
+DATABASE_URL: Optional[str] = os.getenv("DATABASE_URL") or None
 
 supabase: Optional[Client] = None
 
@@ -125,12 +126,68 @@ def verify_bearer_token(authorization_header: Optional[str]) -> Dict[str, Any]:
         return {"authenticated": False, "userId": None, "email": None, "role": "anonymous", "reason": f"auth_error: {exc}"}
 
 
+def get_postgres_connection():
+    """
+    Open a short-lived direct PostgreSQL connection using `DATABASE_URL` (backend-only).
+    Enforces a 5s connect timeout and SSL (`sslmode=require`) for Supabase Postgres.
+    Returns `None` if `DATABASE_URL` is unset or `psycopg` is unavailable.
+    """
+    db_url = os.getenv("DATABASE_URL") or DATABASE_URL
+    if not db_url:
+        return None
+    try:
+        import psycopg  # type: ignore
+    except ImportError:
+        return None
+    kwargs: Dict[str, Any] = {"connect_timeout": 5}
+    if "sslmode=" not in db_url and "localhost" not in db_url and "127.0.0.1" not in db_url:
+        kwargs["sslmode"] = "require"
+    return psycopg.connect(db_url, **kwargs)
+
+
+def check_postgres_connectivity() -> Dict[str, Any]:
+    """Probe direct PostgreSQL (`DATABASE_URL`) and PostGIS extension availability."""
+    db_url = os.getenv("DATABASE_URL") or DATABASE_URL
+    result: Dict[str, Any] = {
+        "postgresConfigured": bool(db_url),
+        "postgresDirectConnected": False,
+        "postgisEnabled": False,
+        "postgresError": None,
+    }
+    if not db_url:
+        result["postgresError"] = "DATABASE_URL is not set in backend environment."
+        return result
+    conn = None
+    try:
+        conn = get_postgres_connection()
+        if conn is None:
+            result["postgresError"] = "psycopg driver is not installed."
+            return result
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1;")
+            cur.fetchone()
+            result["postgresDirectConnected"] = True
+            cur.execute("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis');")
+            row = cur.fetchone()
+            result["postgisEnabled"] = bool(row and row[0])
+    except Exception as exc:
+        result["postgresError"] = str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return result
+
+
 def check_supabase_connectivity() -> Dict[str, Any]:
     """
     Probe actual Supabase Postgres & Storage connectivity using the backend service-role client.
     Never exposes credentials or raw keys in output.
     """
     configured = is_supabase_configured()
+    pg_status = check_postgres_connectivity()
     key_mode = (
         "service_role"
         if os.getenv("SUPABASE_SERVICE_ROLE_KEY")
@@ -145,6 +202,7 @@ def check_supabase_connectivity() -> Dict[str, Any]:
         "storageConnected": False,
         "databaseError": None,
         "storageError": None,
+        **pg_status,
     }
     if not configured or supabase is None:
         status["databaseError"] = "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set in backend environment."

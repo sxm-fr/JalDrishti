@@ -6,6 +6,7 @@ python-multipart>=0.0.9
 PyYAML>=6.0.2
 requests>=2.32.0
 supabase>=2.10.0
+psycopg[binary]>=3.2.0
 numpy>=1.26.0,<3.0.0
 rasterio>=1.4.0
 opencv-python-headless>=4.10.0

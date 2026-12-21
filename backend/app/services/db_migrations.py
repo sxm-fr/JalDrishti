@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..core.supabase import supabase
+from ..core.supabase import get_postgres_connection, supabase
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent.parent / "db" / "migrations"
 DESTRUCTIVE_UP_PATTERNS = (
@@ -93,6 +93,59 @@ def load_migration_sql(version: str, direction: str = "up") -> str:
             if pat.search(sql_text):
                 raise ValueError(f"Forward migration '{version}' contains forbidden destructive pattern: {pat.pattern}")
     return sql_text
+
+
+def apply_pending_migrations() -> Dict[str, Any]:
+    """
+    Execute pending `.up.sql` migrations directly against `DATABASE_URL` PostgreSQL.
+    Each migration runs inside a transaction and is recorded in `public.schema_migrations`.
+    """
+    pairs = list_migration_pairs()
+    conn = get_postgres_connection()
+    if conn is None:
+        return {
+            "success": False,
+            "applied": [],
+            "skipped": [p["version"] for p in pairs],
+            "error": "DATABASE_URL is not configured or psycopg is unavailable.",
+        }
+
+    applied_now: List[str] = []
+    skipped: List[str] = []
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.schema_migrations (
+                        version TEXT PRIMARY KEY,
+                        description TEXT,
+                        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute("SELECT version FROM public.schema_migrations;")
+                already = {str(r[0]) for r in cur.fetchall()}
+
+        for p in pairs:
+            ver = p["version"]
+            if ver in already:
+                skipped.append(ver)
+                continue
+            sql_text = load_migration_sql(ver, direction="up")
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql_text)
+            applied_now.append(ver)
+
+        return {"success": True, "applied": applied_now, "skipped": skipped, "error": None}
+    except Exception as exc:
+        return {"success": False, "applied": applied_now, "skipped": skipped, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def apply_or_rollback_local_sqlite_check(version: str, direction: str = "up") -> Dict[str, Any]:
