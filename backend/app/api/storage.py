@@ -5,8 +5,10 @@ Row Level Security / Bearer Auth validation, and Synchronized Analytics Metadata
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any, Dict, Optional
+import anyio
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
@@ -66,14 +68,37 @@ def _resolve_auth_context(authorization: Optional[str]) -> Optional[str]:
 
 
 @router.get("/status", summary="Verify live Supabase database and storage connectivity")
-def storage_and_db_status():
+async def storage_and_db_status():
     """
     Return Supabase Postgres DB, Storage bucket readiness, and key-isolation status.
     Never exposes credentials or service role keys.
     """
-    conn = check_supabase_connectivity()
-    objs = list_storage_objects(limit=10)
-    analytics = get_persisted_analytics(limit=5)
+    async def _probe(fn, fallback):
+        try:
+            return await asyncio.wait_for(anyio.to_thread.run_sync(fn), timeout=6.5)
+        except Exception as exc:
+            return fallback(exc)
+
+    conn, objs, analytics = await asyncio.gather(
+        _probe(
+            check_supabase_connectivity,
+            lambda exc: {
+                "configured": False,
+                "urlConfigured": bool(os.getenv("SUPABASE_URL")),
+                "keyMode": "none",
+                "serviceRoleIsolated": True,
+                "databaseConnected": False,
+                "storageConnected": False,
+                "databaseError": f"Probe timed out or failed: {exc}",
+                "storageError": f"Probe timed out or failed: {exc}",
+            },
+        ),
+        _probe(lambda: list_storage_objects(limit=10), lambda _exc: {"count": 0, "source": "unavailable"}),
+        _probe(
+            lambda: get_persisted_analytics(limit=5),
+            lambda _exc: {"satelliteScenes": [], "spectralIndexResults": [], "changeDetectionResults": []},
+        ),
+    )
     return {
         **conn,
         "bucketsConfigured": list(BUCKET_SPECS.keys()),
@@ -98,7 +123,8 @@ def list_configured_buckets():
 
 
 @router.post("/buckets/ensure", summary="Provision missing private buckets via backend service role")
-def provision_buckets():
+def provision_buckets(authorization: Optional[str] = Header(None)):
+    _resolve_auth_context(authorization)
     return ensure_storage_buckets()
 
 
@@ -130,6 +156,9 @@ def upload_base64_object(
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+MAX_RAW_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
 @router.post("/upload-raw", status_code=201, summary="Upload raw binary file into Supabase Storage and sync metadata")
 async def upload_raw_object(
     request: Request,
@@ -141,16 +170,27 @@ async def upload_raw_object(
     authorization: Optional[str] = Header(None),
 ):
     owner_user_id = _resolve_auth_context(authorization)
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_RAW_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Upload exceeds 50 MB limit.")
+        except ValueError:
+            pass
     raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_RAW_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Upload exceeds 50 MB limit.")
     try:
-        return upload_bytes_with_sync(
-            bucket_id=bucket,
-            data=raw_bytes,
-            filename=filename,
-            content_type=content_type,
-            folder=folder,
-            watershed_code=watershed_code,
-            owner_user_id=owner_user_id,
+        return await anyio.to_thread.run_sync(
+            lambda: upload_bytes_with_sync(
+                bucket_id=bucket,
+                data=raw_bytes,
+                filename=filename,
+                content_type=content_type,
+                folder=folder,
+                watershed_code=watershed_code,
+                owner_user_id=owner_user_id,
+            )
         )
     except StorageValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

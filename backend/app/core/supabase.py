@@ -41,7 +41,14 @@ supabase: Optional[Client] = None
 
 if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY and create_client is not None:
     try:
-        supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+        if ClientOptions is not None:
+            try:
+                _opts = ClientOptions(postgrest_client_timeout=5, storage_client_timeout=5)
+                supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, options=_opts)
+            except TypeError:
+                supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+        else:
+            supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
     except Exception as err:
         print(f"Warning: Failed to initialize Supabase client: {err}")
 else:
