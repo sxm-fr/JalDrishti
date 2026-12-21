@@ -9,12 +9,16 @@ is configured.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from ..core.supabase import get_postgres_connection, supabase
+
+logger = logging.getLogger("jaldrishti.migrations")
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent.parent / "db" / "migrations"
 DESTRUCTIVE_UP_PATTERNS = (
@@ -124,11 +128,35 @@ def load_migration_sql(version: str, direction: str = "up") -> str:
     return sql_text
 
 
+@contextmanager
+def _managed_transaction(conn: Any) -> Iterator[None]:
+    """
+    Execute a block in a transaction without closing the connection on exit.
+    In psycopg3, `with conn:` closes the connection on __exit__, so we use
+    `conn.transaction()` (or explicit commit/rollback for DBAPI2 mocks).
+    """
+    tx_factory = getattr(conn, "transaction", None)
+    if callable(tx_factory):
+        with tx_factory():
+            yield
+        return
+
+    try:
+        yield
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
+
 def apply_pending_migrations() -> Dict[str, Any]:
     """
     Execute pending `.up.sql` migrations directly against `DATABASE_URL` PostgreSQL.
-    Each migration runs inside a transaction, records itself in `public.schema_migrations`,
-    and notifies PostgREST to reload its schema cache.
+    Each migration runs inside its own transaction while keeping the connection open
+    until all migrations complete, then notifies PostgREST to reload its schema cache.
     """
     global _last_migration_result
     pairs = list_migration_pairs()
@@ -143,10 +171,12 @@ def apply_pending_migrations() -> Dict[str, Any]:
         _last_migration_result = res
         return res
 
+    logger.info("Connection opened for database migrations (%d migration files found)", len(pairs))
     applied_now: List[str] = []
     skipped: List[str] = []
+    current_version: Optional[str] = None
     try:
-        with conn:
+        with _managed_transaction(conn):
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -165,30 +195,49 @@ def apply_pending_migrations() -> Dict[str, Any]:
             if ver in already:
                 skipped.append(ver)
                 continue
+            current_version = ver
             sql_text = load_migration_sql(ver, direction="up")
-            with conn:
+            logger.info("Migration started: %s", ver)
+            with _managed_transaction(conn):
                 with conn.cursor() as cur:
                     cur.execute(sql_text)
+                    logger.info("Statements executed for %s (%d chars)", ver, len(sql_text))
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = %s);",
+                        (ver,),
+                    )
+                    recorded_row = cur.fetchone()
+                    if not (recorded_row and recorded_row[0]):
+                        cur.execute(
+                            "INSERT INTO public.schema_migrations (version, description) VALUES (%s, %s) ON CONFLICT (version) DO NOTHING;",
+                            (ver, f"Applied by JalDrishti migration runner ({ver})"),
+                        )
+            logger.info("Transaction committed for %s", ver)
+            logger.info("Migration recorded: %s", ver)
             applied_now.append(ver)
+            current_version = None
 
         if applied_now:
             try:
-                with conn:
+                with _managed_transaction(conn):
                     with conn.cursor() as cur:
                         cur.execute("NOTIFY pgrst, 'reload schema';")
-            except Exception:
-                pass
+                logger.info("PostgREST schema reload notified after %d migration(s)", len(applied_now))
+            except Exception as notify_exc:
+                logger.warning("PostgREST schema reload notification skipped: %s", notify_exc)
 
         res = {"success": True, "applied": applied_now, "skipped": skipped, "error": None}
         _last_migration_result = res
         return res
     except Exception as exc:
+        logger.error("Migration failed at %s: %s", current_version or "bootstrap", exc)
         res = {"success": False, "applied": applied_now, "skipped": skipped, "error": str(exc)}
         _last_migration_result = res
         return res
     finally:
         try:
             conn.close()
+            logger.info("Migration database connection closed")
         except Exception:
             pass
 
